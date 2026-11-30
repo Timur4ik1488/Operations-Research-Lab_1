@@ -190,13 +190,21 @@ def simultaneous_blocks(task, res, way="formula"):
         y_used = s2["y"]
     else:
         blocks += S("Способ 1: формула Δj = (y*, A^j) − c_j", "green")
-        blocks += T("Δj — оценки из конечной таблицы. Для балансовых переменных A^j — единичный вектор, "
-                    "а c_j = 0, поэтому Δj = y_k (k — номер строки, где стоит единица).", "black")
-        for k in range(m):
-            nm = f"x{n + k + 1}"
-            e = _vec([1 if i == k else 0 for i in range(m)])
-            blocks += FORM(f"Δ{n + k + 1} = (y*, A{n + k + 1}) − c{n + k + 1}:   {f(s1['estimates'][nm])} = "
-                           f"(y1; …; y{m})·{e} − 0   ⇒   y{k + 1} = {f(s1['y'][k])}", "black", 2)
+        if s1.get("has_slack", True):
+            blocks += T("Δj — оценки из конечной таблицы. Для балансовых переменных A^j — единичный вектор, "
+                        "а c_j = 0, поэтому Δj = y_k (k — номер строки, где стоит единица).", "black")
+            for k in range(m):
+                nm = f"x{n + k + 1}"
+                e = _vec([1 if i == k else 0 for i in range(m)])
+                val = s1["estimates"].get(nm, s1["y"][k])
+                blocks += FORM(f"Δ{n + k + 1} = (y*, A{n + k + 1}) − c{n + k + 1}:   {f(val)} = "
+                               f"(y1; …; y{m})·{e} − 0   ⇒   y{k + 1} = {f(s1['y'][k])}", "black", 2)
+        else:
+            blocks += T("Δj — оценки из конечной таблицы. По формуле связи Δj = (y*, A^j) − c_j. "
+                        "Для базисных переменных конечной таблицы Δj = 0, поэтому (y*, A^j) = c_j:", "black")
+            for eq in s1.get("equations", []):
+                blocks += FORM(eq, "black", 2)
+            blocks += T("Решая полученную систему уравнений относительно y, находим:", "black")
         blocks += FORM("y* = " + _vec(s1["y"]), "red")
         y_used = s1["y"]
     blocks += T("Проверка вторым способом совпала." if s1.get("agrees_with_inverse_method")

@@ -55,12 +55,13 @@ def spin(lo, hi, val) -> QSpinBox:
     s = QSpinBox()
     s.setRange(lo, hi)
     s.setValue(val)
-    s.setFixedWidth(64)
-    s.setButtonSymbols(QSpinBox.NoButtons)
+    s.setFixedSize(64, G + 6)
     s.setAlignment(Qt.AlignCenter)
+    fam = theme.hand().family()
     s.setStyleSheet(f"QSpinBox{{background:transparent;border:none;border-bottom:2px solid #1c3faa;"
-                    f"color:#1c3faa;font-family:'{theme.hand().family()}';font-size:21px;"
-                    f"padding:0 2px;}}")
+                    f"color:#1c3faa;font-family:'{fam}';font-size:21px;}}"
+                    f"QSpinBox:focus{{border-bottom:2px solid #d11f2f;}}"
+                    f"QSpinBox::up-button,QSpinBox::down-button{{width:0px;height:0px;border:none;}}")
     return s
 
 

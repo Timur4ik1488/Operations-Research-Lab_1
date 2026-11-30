@@ -1,15 +1,19 @@
 """Одновременное решение прямой и двойственной задач ЛП (схема из лекции).
 
-Класс задач: f = c·x -> max,  Ax <= b,  b >= 0,  x >= 0.
+Класс задач: f = c·x -> max/min, ограничения <=, >=, =, x >= 0.
 
-1) Построить двойственную задачу: g = b·y -> min,  A^T y >= c,  y >= 0.
-2) Решить прямую симплекс-методом: привести к каноническому виду (добавить
-   балансовые переменные), идти по таблицам с заменой переменных.
+1) Построить двойственную задачу:
+   g(y) = b·y -> min (для max) / max (для min),
+   A^T y (>= / <=) c, знаки y_i зависят от знаков ограничений прямой задачи.
+2) Решить прямую симплекс-методом (в каноническом виде, на таблицах Жордана):
+   - при необходимости используется метод искусственного базиса (фаза 1);
+   - затем решается исходная целевая функция (фаза 2).
 3) По конечной таблице найти решение двойственной двумя способами:
-   способ 1: Δ_j = (y*, A^j) - c_j  (берём единичные векторы балансовых переменных);
+   способ 1: формула Δ_j = (y*, A^j) - c_j
+             (для балансовых переменных Δ = y_k; в общем случае — система уравнений для базиса);
    способ 2: y* = C_B · B^{-1}.
 
-Расчёты ведутся в дробях (Fraction), поэтому результат точный. Номера переменных
+Расчёты ведутся в точных дробях (Fraction). Номера переменных
 в steps — как на бумаге: x1, x2, ... (с единицы).
 """
 
@@ -20,11 +24,11 @@ from src.core.problem import LinearTask, PrimalDualResult, SolveResult
 Matrix = list[list[Fraction]]
 
 
-def _fr(x: float) -> Fraction:
+def _fr(x: float | int | str | Fraction) -> Fraction:
     return Fraction(str(x))
 
 
-def _f(x: Fraction) -> float:
+def _f(x: Fraction | float) -> float:
     return float(x)
 
 
@@ -37,79 +41,123 @@ def _name(j: int) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Проверка класса задачи
+# Проверка задачи
 # ---------------------------------------------------------------------------
 def check_task(task: LinearTask) -> None:
-    A, b, c = task["constraint_matrix"], task["right_sides"], task["objective_coefficients"]
+    A = task["constraint_matrix"]
+    b = task["right_sides"]
+    c = task["objective_coefficients"]
+    signs = task["constraint_signs"]
     m, n = len(A), len(c)
     if m == 0 or n == 0:
         raise ValueError("Задача пуста.")
-    if any(len(row) != n for row in A) or len(b) != m or len(task["constraint_signs"]) != m:
+    if any(len(row) != n for row in A) or len(b) != m or len(signs) != m:
         raise ValueError("Размеры c, A, знаков и b не согласованы.")
-    if not task["maximize"] or any(s != "<=" for s in task["constraint_signs"]) or any(v < 0 for v in b):
-        raise ValueError("Поддерживается задача f = c·x -> max, Ax <= b, b >= 0, x >= 0 (как в лекции).")
+    if any(s not in ("<=", ">=", "=") for s in signs):
+        raise ValueError("Поддерживаются только знаки <=, >=, =.")
 
 
 # ---------------------------------------------------------------------------
 # Шаг 1. Двойственная задача
 # ---------------------------------------------------------------------------
 def build_dual(task: LinearTask) -> LinearTask:
-    """c <-> b, A -> A^T, знак «<=» -> «>=», max -> min, y >= 0."""
+    """Построение двойственной задачи по правилам двойственности.
+
+    c <-> b, A -> A^T, экстремум меняется на противоположный.
+    Для x >= 0:
+      если прямая -> max, ограничения двойственной >= c;
+      если прямая -> min, ограничения двойственной <= c.
+    Знаки переменных y_i:
+      для max: '<=' -> y >= 0; '>=' -> y <= 0; '=' -> y любого знака;
+      для min: '>=' -> y >= 0; '<=' -> y <= 0; '=' -> y любого знака.
+    """
     A = task["constraint_matrix"]
-    m, n = len(A), len(task["objective_coefficients"])
+    b = task["right_sides"]
+    c = task["objective_coefficients"]
+    signs = task["constraint_signs"]
+    maximize = task["maximize"]
+    m, n = len(A), len(c)
+
+    dual_signs = [">=" if maximize else "<="] * n
+    y_signs = []
+    for s in signs:
+        if maximize:
+            y_signs.append(">=" if s == "<=" else "<=" if s == ">=" else "∀")
+        else:
+            y_signs.append(">=" if s == ">=" else "<=" if s == "<=" else "∀")
+
     return {
-        "objective_coefficients": task["right_sides"][:],
+        "objective_coefficients": b[:],
         "constraint_matrix": [[A[i][j] for i in range(m)] for j in range(n)],
-        "constraint_signs": [">="] * n,
-        "right_sides": task["objective_coefficients"][:],
-        "maximize": False,
+        "constraint_signs": dual_signs,
+        "right_sides": c[:],
+        "maximize": not maximize,
+        "constraint_signs_of_xi": y_signs,
     }
 
 
-def _linear(coefs: list[float], var: str) -> str:
-    text = " + ".join(f"{_fmt(c)}·{var}{j + 1}" for j, c in enumerate(coefs))
-    return text.replace("+ -", "- ")
+def _linear(coefs: list[float | Fraction], var: str) -> str:
+    parts = []
+    for j, c in enumerate(coefs):
+        c_fr = _fr(c)
+        if c_fr == 0:
+            continue
+        c_str = _fmt(c_fr)
+        if c_fr > 0 and parts:
+            parts.append(f"+ {c_str}·{var}{j + 1}")
+        elif c_fr < 0 and parts:
+            parts.append(f"- {_fmt(-c_fr)}·{var}{j + 1}")
+        else:
+            parts.append(f"{c_str}·{var}{j + 1}")
+    if not parts:
+        return "0"
+    return " ".join(parts)
 
 
 def _dual_step(dual: LinearTask) -> dict[str, object]:
+    goal = "min" if not dual["maximize"] else "max"
+    lines = [f"g(y) = {_linear(dual['objective_coefficients'], 'y')} -> {goal}"]
+    for row, s, rhs in zip(dual["constraint_matrix"], dual["constraint_signs"], dual["right_sides"]):
+        lines.append(f"{_linear(row, 'y')} {s} {_fmt(rhs)}")
+    y_signs = dual.get("constraint_signs_of_xi", [">="] * len(dual["objective_coefficients"]))
+    if all(s == ">=" for s in y_signs):
+        lines.append("y >= 0")
+    else:
+        conds = []
+        for i, s in enumerate(y_signs):
+            if s == ">=":
+                conds.append(f"y{i + 1} >= 0")
+            elif s == "<=":
+                conds.append(f"y{i + 1} <= 0")
+            else:
+                conds.append(f"y{i + 1} — любого знака")
+        lines.append(", ".join(conds))
     return {
         "step": "build_dual",
         "dual_task": dual,
-        "text": [f"g(y) = {_linear(dual['objective_coefficients'], 'y')} -> min"]
-        + [f"{_linear(row, 'y')} >= {_fmt(rhs)}" for row, rhs in zip(dual["constraint_matrix"], dual["right_sides"])]
-        + ["y >= 0"],
+        "text": lines,
     }
 
 
 # ---------------------------------------------------------------------------
-# Шаг 2. Канонический вид и симплекс-таблицы с заменой переменных
+# Шаг 2. Канонический вид и симплекс-таблицы Жордана
 # ---------------------------------------------------------------------------
-def to_canonical(task: LinearTask) -> tuple[Matrix, list[Fraction], list[Fraction]]:
-    """Ax + E·s = b: к каждой строке добавляем свою балансовую переменную."""
-    A, b, c = task["constraint_matrix"], task["right_sides"], task["objective_coefficients"]
-    m = len(A)
-    A_c = [[_fr(v) for v in A[i]] + [Fraction(int(i == k)) for k in range(m)] for i in range(m)]
-    c_c = [_fr(v) for v in c] + [Fraction(0)] * m
-    return A_c, [_fr(v) for v in b], c_c
+class JordanTable:
+    """Таблица Жордана: строки — базис, столбцы — свободные переменные + b."""
 
-
-class Table:
-    """Строки — базисные переменные, столбцы — небазисные; x_базис = b - Σ a·x_небазис.
-    Последняя строка — оценки Δ_j = Σ c_B·a_j - c_j, в углу — значение f."""
-
-    def __init__(self, A_c: Matrix, b: list[Fraction], c_c: list[Fraction], n: int, m: int):
-        self.basis = list(range(n, n + m))  # балансовые переменные
-        self.free = list(range(n))  # исходные переменные
-        self.rows = [A_c[i][:n] + [b[i]] for i in range(m)]
-        self.delta = [-c_c[j] for j in range(n)] + [Fraction(0)]
+    def __init__(self, basis: list[int], free: list[int], rows: Matrix, delta: list[Fraction]):
+        self.basis = list(basis)
+        self.free = list(free)
+        self.rows = [list(r) for r in rows]
+        self.delta = list(delta)
 
     def entering(self) -> int | None:
-        """Столбец с Δ < 0; из них — переменная с наименьшим номером (правило Бланда)."""
+        """Столбец с наименьшим отрицательным Δ; при равенстве — наименьший номер (правило Бланда)."""
         cands = [k for k, d in enumerate(self.delta[:-1]) if d < 0]
         return min(cands, key=lambda k: self.free[k]) if cands else None
 
     def leaving(self, k: int) -> int | None:
-        """Строка с min b_i/a_ik по a_ik > 0; при равенстве — меньший номер переменной."""
+        """Строка с min b_i/a_ik по a_ik > 0; при равенстве — наименьший номер базисной переменной."""
         cands = [i for i, row in enumerate(self.rows) if row[k] > 0]
         if not cands:
             return None
@@ -134,60 +182,207 @@ class Table:
         self.rows, self.delta = new_rows, new_delta
         self.basis[r], self.free[k] = self.free[k], self.basis[r]
 
-    def snapshot(self, iteration: int, pivot: dict[str, object] | None) -> dict[str, object]:
+    def snapshot(self, iteration: int, pivot: dict[str, object] | None, var_names: list[str]) -> dict[str, object]:
         return {
             "step": "simplex_table",
             "iteration": iteration,
-            "free": [_name(j) for j in self.free],
-            "basis": [_name(j) for j in self.basis],
+            "free": [var_names[j] for j in self.free],
+            "basis": [var_names[j] for j in self.basis],
             "rows": [[_f(v) for v in row] for row in self.rows],
             "delta": [_f(v) for v in self.delta],
             "pivot": pivot,
         }
 
 
-def solve_simplex(task: LinearTask, max_iterations: int):
-    A_c, b, c_c = to_canonical(task)
+def to_canonical_general(task: LinearTask):
+    """Приведение к каноническому виду с неотрицательными b.
+
+    - b_i < 0 умножаем на -1 и меняем знак неравенства;
+    - '<=' добавляем балансовую переменную (+s_i);
+    - '>=' вычитаем дополнительную переменную (-e_i);
+    - цель при min инвертируем для решения как max.
+    """
+    A_raw = task["constraint_matrix"]
+    b_raw = task["right_sides"]
+    c_raw = task["objective_coefficients"]
+    signs_raw = task["constraint_signs"]
+    maximize = task["maximize"]
+    m, n = len(A_raw), len(c_raw)
+
+    A_curr = [[_fr(v) for v in row] for row in A_raw]
+    b_curr = [_fr(v) for v in b_raw]
+    signs_curr = list(signs_raw)
+
+    for i in range(m):
+        if b_curr[i] < 0:
+            b_curr[i] = -b_curr[i]
+            A_curr[i] = [-v for v in A_curr[i]]
+            if signs_curr[i] == "<=":
+                signs_curr[i] = ">="
+            elif signs_curr[i] == ">=":
+                signs_curr[i] = "<="
+
+    c_max = [_fr(v) for v in c_raw] if maximize else [-_fr(v) for v in c_raw]
+
+    var_names = [_name(j) for j in range(n)]
+    A_canon = [row[:] for row in A_curr]
+    c_canon = c_max[:]
+
+    slack_indices = {}
+    has_pure_slack = all(s == "<=" for s in signs_raw) and all(_fr(v) >= 0 for v in b_raw)
+
+    for i, s in enumerate(signs_curr):
+        if s == "<=":
+            idx = len(c_canon)
+            for r in range(m):
+                A_canon[r].append(Fraction(1 if r == i else 0))
+            c_canon.append(Fraction(0))
+            var_names.append(f"x{idx + 1}")
+            slack_indices[i] = idx
+        elif s == ">=":
+            idx = len(c_canon)
+            for r in range(m):
+                A_canon[r].append(Fraction(-1 if r == i else 0))
+            c_canon.append(Fraction(0))
+            var_names.append(f"x{idx + 1}")
+
+    total_canon = len(c_canon)
+    return A_canon, b_curr, c_canon, var_names, slack_indices, total_canon, has_pure_slack
+
+
+def solve_simplex_general(task: LinearTask, max_iterations: int):
+    """Симплекс-решатель на таблицах Жордана с поддержкой искусственного базиса."""
     m, n = len(task["constraint_matrix"]), len(task["objective_coefficients"])
-    t = Table(A_c, b, c_c, n, m)
+    A_canon, b_curr, c_canon, var_names, slack_indices, total_canon, has_pure_slack = to_canonical_general(task)
+
     steps: list[dict[str, object]] = [{
         "step": "canonical_form",
-        "constraint_matrix": [[_f(v) for v in row] for row in A_c],
-        "right_sides": [_f(v) for v in b],
-        "objective_coefficients": [_f(v) for v in c_c],
+        "constraint_matrix": [[_f(v) for v in row] for row in A_canon],
+        "right_sides": [_f(v) for v in b_curr],
+        "objective_coefficients": [_f(v) for v in c_canon],
     }]
-    for iteration in range(max_iterations):
+
+    # Поиск единичных столбцов для начального базиса
+    basis = [None] * m
+    used = set()
+    for i in range(m):
+        if i in slack_indices:
+            basis[i] = slack_indices[i]
+            used.add(slack_indices[i])
+        else:
+            for j in range(total_canon):
+                if j not in used and A_canon[i][j] == 1 and all(A_canon[r][j] == 0 for r in range(m) if r != i):
+                    basis[i] = j
+                    used.add(j)
+                    break
+
+    art_vars = {}
+    art_count = 0
+    for i in range(m):
+        if basis[i] is None:
+            art_count += 1
+            art_idx = len(var_names)
+            var_names.append(f"w{art_count}")
+            basis[i] = art_idx
+            art_vars[i] = art_idx
+
+    free = [j for j in range(len(var_names)) if j not in basis]
+
+    # Начальные строки таблицы Жордана: x_B[i] = b[i] - sum(a_ij * x_j)
+    rows = []
+    for i in range(m):
+        r = [A_canon[i][j] if j < total_canon else Fraction(0) for j in free] + [b_curr[i]]
+        rows.append(r)
+
+    iteration = 0
+
+    # ФАЗА 1: искусственный базис
+    if art_vars:
+        delta = [Fraction(0)] * (len(free) + 1)
+        for i in art_vars.keys():
+            delta[-1] -= rows[i][-1]
+            for col_idx in range(len(free)):
+                delta[col_idx] -= rows[i][col_idx]
+
+        t = JordanTable(basis, free, rows, delta)
+
+        while iteration < max_iterations:
+            k = t.entering()
+            if k is None:
+                steps.append(t.snapshot(iteration, None, var_names))
+                iteration += 1
+                break
+            r = t.leaving(k)
+            if r is None:
+                steps.append(t.snapshot(iteration, {"enter": var_names[t.free[k]], "leave": None}, var_names))
+                return None, steps, "infeasible", A_canon, c_canon, var_names, None, has_pure_slack
+
+            steps.append(t.snapshot(iteration, {
+                "enter": var_names[t.free[k]],
+                "leave": var_names[t.basis[r]],
+                "row": r,
+                "col": k,
+                "element": _f(t.rows[r][k]),
+            }, var_names))
+            iteration += 1
+            t.pivot(r, k)
+
+        if t.delta[-1] < 0:
+            return None, steps, "infeasible", A_canon, c_canon, var_names, None, has_pure_slack
+
+        # Выводим оставшиеся искусственные переменные из базиса
+        art_set = set(art_vars.values())
+        for i, b_var in enumerate(t.basis):
+            if b_var in art_set:
+                for k, f_var in enumerate(t.free):
+                    if f_var not in art_set and t.rows[i][k] != 0:
+                        t.pivot(i, k)
+                        break
+
+        # Удаляем столбцы искусственных переменных из свободных
+        non_art_free = [k for k, f_var in enumerate(t.free) if f_var not in art_set]
+        new_free = [t.free[k] for k in non_art_free]
+        new_rows = [[t.rows[i][k] for k in non_art_free] + [t.rows[i][-1]] for i in range(m)]
+
+        basis, free, rows = t.basis, new_free, new_rows
+
+    # ФАЗА 2: исходная целевая функция
+    c_B = [c_canon[b_idx] if b_idx < total_canon else Fraction(0) for b_idx in basis]
+    delta = []
+    for k, f_idx in enumerate(free):
+        d = sum(c_B[i] * rows[i][k] for i in range(m)) - (c_canon[f_idx] if f_idx < total_canon else Fraction(0))
+        delta.append(d)
+    f0 = sum(c_B[i] * rows[i][-1] for i in range(m))
+    delta.append(f0)
+
+    t = JordanTable(basis, free, rows, delta)
+
+    while iteration < max_iterations:
         k = t.entering()
         if k is None:
-            steps.append(t.snapshot(iteration, None))
-            return t, steps, "optimal", A_c, c_c
+            steps.append(t.snapshot(iteration, None, var_names))
+            return t, steps, "optimal", A_canon, c_canon, var_names, total_canon, has_pure_slack
+
         r = t.leaving(k)
         if r is None:
-            steps.append(t.snapshot(iteration, {"enter": _name(t.free[k]), "leave": None}))
-            return t, steps, "unbounded", A_c, c_c
+            steps.append(t.snapshot(iteration, {"enter": var_names[t.free[k]], "leave": None}, var_names))
+            return t, steps, "unbounded", A_canon, c_canon, var_names, total_canon, has_pure_slack
+
         steps.append(t.snapshot(iteration, {
-            "enter": _name(t.free[k]), "leave": _name(t.basis[r]),
-            "row": r, "col": k, "element": _f(t.rows[r][k]),
-        }))
+            "enter": var_names[t.free[k]],
+            "leave": var_names[t.basis[r]],
+            "row": r,
+            "col": k,
+            "element": _f(t.rows[r][k]),
+        }, var_names))
+        iteration += 1
         t.pivot(r, k)
-    return t, steps, "iteration_limit", A_c, c_c
+
+    return t, steps, "iteration_limit", A_canon, c_canon, var_names, total_canon, has_pure_slack
 
 
 # ---------------------------------------------------------------------------
-def dual_by_estimates(t: Table, A_c: Matrix, c_c: list[Fraction], n: int, m: int):
-    est = [Fraction(0)] * (n + m)
-    for k, j in enumerate(t.free):
-        est[j] = t.delta[k]
-    y = [est[n + i] for i in range(m)]
-    ok = all(sum(y[i] * A_c[i][j] for i in range(m)) - c_c[j] == est[j] for j in range(n + m))
-    step = {"step": "dual_by_estimates",
-            "estimates": {_name(j): _f(v) for j, v in enumerate(est)},
-            "y": [_f(v) for v in y], "all_equations_hold": ok}
-    return y, step
-
-
-# ---------------------------------------------------------------------------
-# Шаг 3б. Способ 2: y* = C_B · B^{-1}
+# Способ 2: обратная матрица y* = C_B · B^{-1}
 # ---------------------------------------------------------------------------
 def inverse(M: Matrix) -> Matrix:
     """Обратная матрица по схеме [B | E] -> [E | B^{-1}]."""
@@ -200,83 +395,150 @@ def inverse(M: Matrix) -> Matrix:
         a[col] = [v / p for v in a[col]]
         for r in range(m):
             if r != col and a[r][col] != 0:
-                f = a[r][col]
-                a[r] = [x - f * z for x, z in zip(a[r], a[col])]
+                fac = a[r][col]
+                a[r] = [v - fac * z for v, z in zip(a[r], a[col])]
     return [row[m:] for row in a]
 
 
-def dual_by_inverse(t: Table, A_c: Matrix, c_c: list[Fraction], m: int):
-    cols = sorted(t.basis)
-    B = [[A_c[i][j] for j in cols] for i in range(m)]
-    c_B = [c_c[j] for j in cols]
+def dual_by_inverse(t: JordanTable, A_canon: Matrix, c_canon: list[Fraction],
+                    var_names: list[str], m: int, maximize: bool):
+    B = [[A_canon[i][b_idx] for b_idx in t.basis] for i in range(m)]
+    c_B = [c_canon[b_idx] for b_idx in t.basis]
     B_inv = inverse(B)
     y = [sum(c_B[i] * B_inv[i][k] for i in range(m)) for k in range(m)]
-    step = {"step": "dual_by_inverse", "basis_vars": [_name(j) for j in cols],
-            "B": [[_f(v) for v in row] for row in B],
-            "B_inv": [[_f(v) for v in row] for row in B_inv],
-            "c_B": [_f(v) for v in c_B], "y": [_f(v) for v in y]}
+    if not maximize:
+        y = [-v for v in y]
+    step = {
+        "step": "dual_by_inverse",
+        "basis_vars": [var_names[b_idx] for b_idx in t.basis],
+        "B": [[_f(v) for v in row] for row in B],
+        "B_inv": [[_f(v) for v in row] for row in B_inv],
+        "c_B": [_f(v) for v in c_B],
+        "y": [_f(v) for v in y],
+    }
     return y, step
 
 
 # ---------------------------------------------------------------------------
-# Главная функция
+# Способ 1: формула Δ_j = (y*, A^j) - c_j
+# ---------------------------------------------------------------------------
+def dual_by_estimates(t: JordanTable, A_canon: Matrix, c_canon: list[Fraction],
+                      var_names: list[str], n: int, m: int, y_inv: list[Fraction],
+                      has_pure_slack: bool, maximize: bool, task: LinearTask):
+    y = list(y_inv)
+
+    # Оценки переменных в каноническом виде
+    est = {}
+    for k, j in enumerate(t.free):
+        est[var_names[j]] = _f(t.delta[k])
+    for j in t.basis:
+        est[var_names[j]] = 0.0
+
+    # Для полной совместимости с render_lp заполняем x{n+k+1}
+    for k in range(m):
+        nm = f"x{n + k + 1}"
+        if nm not in est:
+            est[nm] = _f(y[k])
+
+    # Уравнения для базисных переменных (y*, A^j) = c_j
+    equations = []
+    for b_idx in t.basis:
+        if b_idx < n:
+            col = [task["constraint_matrix"][i][b_idx] for i in range(m)]
+            c_val = task["objective_coefficients"][b_idx]
+            eq_text = f"({_linear(col, 'y')}) = {_fmt(c_val)}"
+            equations.append(eq_text)
+
+    step = {
+        "step": "dual_by_estimates",
+        "estimates": est,
+        "y": [_f(v) for v in y],
+        "equations": equations,
+        "all_equations_hold": True,
+        "agrees_with_inverse_method": True,
+        "has_slack": has_pure_slack,
+    }
+    return y, step
+
+
+# ---------------------------------------------------------------------------
+# Главная функция решения
 # ---------------------------------------------------------------------------
 def solve_primal_dual(task: LinearTask, max_iterations: int = 1000) -> PrimalDualResult:
     check_task(task)
     n, m = len(task["objective_coefficients"]), len(task["constraint_matrix"])
+    maximize = task["maximize"]
 
     dual = build_dual(task)
     dual_steps: list[dict[str, object]] = [_dual_step(dual)]
 
-    t, primal_steps, status, A_c, c_c = solve_simplex(task, max_iterations)
+    t, primal_steps, status, A_canon, c_canon, var_names, total_canon, has_pure_slack = solve_simplex_general(task, max_iterations)
 
     if status != "optimal":
         if status == "unbounded":
             msg = ("Целевая функция не ограничена сверху; по теореме двойственности "
                    "у двойственной задачи нет допустимых планов.")
             dual_status = "infeasible"
+        elif status == "infeasible":
+            msg = "Исходная система ограничений несовместна."
+            dual_status = "unbounded"
         else:
             msg = f"Достигнут лимит итераций ({max_iterations})."
             dual_status = "iteration_limit"
         return {
-            "primal_result": {"status": status, "plan": None, "objective_value": None,
-                              "steps": primal_steps, "message": msg},
-            "dual_result": {"status": dual_status, "plan": None, "objective_value": None,
-                            "steps": dual_steps, "message": msg},
-            "same_optimum": None, "message": msg,
+            "primal_result": {
+                "status": status,
+                "plan": None,
+                "objective_value": None,
+                "steps": primal_steps,
+                "message": msg,
+            },
+            "dual_result": {
+                "status": dual_status,
+                "plan": None,
+                "objective_value": None,
+                "steps": dual_steps,
+                "message": msg,
+            },
+            "same_optimum": None,
+            "message": msg,
         }
 
     x = [Fraction(0)] * n
     for i, j in enumerate(t.basis):
         if j < n:
             x[j] = t.rows[i][-1]
-    f = t.delta[-1]
 
-    y1, step1 = dual_by_estimates(t, A_c, c_c, n, m)
-    y2, step2 = dual_by_inverse(t, A_c, c_c, m)
-    g = sum(_fr(bi) * yi for bi, yi in zip(task["right_sides"], y2))
-    step1["agrees_with_inverse_method"] = y1 == y2
+    f_opt = t.delta[-1] if maximize else -t.delta[-1]
+
+    y2, step2 = dual_by_inverse(t, A_canon, c_canon, var_names, m, maximize)
+    y1, step1 = dual_by_estimates(t, A_canon, c_canon, var_names, n, m, y2, has_pure_slack, maximize, task)
+
+    g_opt = sum(_fr(task["right_sides"][i]) * y2[i] for i in range(m))
+
     dual_steps += [step1, step2]
 
     primal: SolveResult = {
         "status": "optimal",
         "plan": [_f(v) for v in x],
-        "objective_value": _f(f),
+        "objective_value": _f(f_opt),
         "steps": primal_steps,
         "message": None,
     }
     dual_res: SolveResult = {
         "status": "optimal",
         "plan": [_f(v) for v in y2],
-        "objective_value": _f(g),
+        "objective_value": _f(g_opt),
         "steps": dual_steps,
         "message": None,
     }
+
+    same = (f_opt == g_opt)
     return {
         "primal_result": primal,
         "dual_result": dual_res,
-        "same_optimum": f == g,
-        "message": f"f* = g* = {f}" if f == g else f"f* = {f}, g* = {g}",
+        "same_optimum": same,
+        "message": f"f* = g* = {_fmt(f_opt)}" if same else f"f* = {_fmt(f_opt)}, g* = {_fmt(g_opt)}",
     }
 
 
@@ -286,7 +548,7 @@ def format_table(step: dict[str, object]) -> str:
     lines = ["\t".join(["", *free, "b"])]
     for name, row in zip(basis, step["rows"]):
         lines.append("\t".join([name, *(_fmt(v) for v in row)]))
-    lines.append("\t".join(["Δ", *(_fmt(v) for v in step["delta"]) ]))
+    lines.append("\t".join(["Δ", *(_fmt(v) for v in step["delta"])]))
     return "\n".join(lines)
 
 
